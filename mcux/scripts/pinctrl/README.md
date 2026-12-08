@@ -19,6 +19,8 @@ and version 26.06 data packs downloaded from
 Other data pack versions usually work, but the layout of the register and signal
 description files inside a pack is not a stable interface, so the tool prints a
 warning when the pack reports a different version.
+The RT1183/RT1184/RT118D/RT118E package definitions have also been verified
+with the 26.09 `MIMXRT1184_Config_20260903.zip` data pack.
 MCUXpresso config tools data sources must be provided to this tool, see below
 for documentation on how to download data sources.
 
@@ -140,6 +142,11 @@ places, and it matters which:
 | ----- | ------ |
 | `mux_mode` | `signal_configuration.xml`, the `MUX_MODE` assignment of a `<connections>` entry. This is the only source: which ALT code selects which peripheral signal is a property of the pad, so the register description cannot supply it |
 | `input_reg` / `input_daisy` | the IOMUXC select-input candidate lists in the pack's register data. A select-input register multiplexes several pads onto one signal, so its definition enumerates the candidate pads and their ALT modes - a complete `(pad, ALT) -> (register, value)` map. `signal_configuration.xml` carries a `DAISY` assignment for only some pad/ALT pairs, so it is not usable on its own |
+
+On RT118x, candidate lists in `IOMUXC` can select pads from `IOMUXC_AON`
+and vice versa. The generator collects pad mux addresses from both instances
+before resolving their select-input candidates.
+Pad names remain scoped to their peripheral domain.
 
 `--iomuxc-file` supplies `fsl_iomuxc.h` as a **cross-check**, not as the
 authority. It is generated from the same upstream database as

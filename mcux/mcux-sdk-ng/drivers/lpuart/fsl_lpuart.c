@@ -327,10 +327,10 @@ static void LPUART_ReadNonBlocking(LPUART_Type *base, uint8_t *data, size_t leng
         }
         else
         {
-            data[i] = (uint8_t)base->DATA;
+            data[i] = (uint8_t)(base->DATA & 0xFFU);
         }
 #else
-        data[i] = (uint8_t)(base->DATA);
+        data[i] = (uint8_t)(base->DATA & 0xFFU);
 #endif
     }
 }
@@ -1526,7 +1526,7 @@ void LPUART_TransferCreateHandle(LPUART_Type *base,
     /* Save the handle in global variables to support the double weak mechanism. */
     s_lpuartHandle[instance] = handle;
 
-    s_lpuartIsr[instance] = LPUART_TransferHandleIRQ;
+    s_lpuartIsr[instance] = &LPUART_TransferHandleIRQ;
 
 /* Enable interrupt in NVIC. */
 #if defined(FSL_FEATURE_LPUART_HAS_SEPARATE_RX_TX_IRQ) && FSL_FEATURE_LPUART_HAS_SEPARATE_RX_TX_IRQ
@@ -1609,7 +1609,7 @@ void LPUART_TransferStopRingBuffer(LPUART_Type *base, lpuart_handle_t *handle)
         EnableGlobalIRQ(irqMask);
     }
 
-    handle->rxRingBuffer     = NULL;
+    handle->rxRingBuffer = NULL;
     handle->rxRingBufferSize = 0U;
     handle->rxRingBufferHead = 0U;
     handle->rxRingBufferTail = 0U;
@@ -1650,14 +1650,7 @@ status_t LPUART_TransferSendNonBlocking(LPUART_Type *base, lpuart_handle_t *hand
     }
     else
     {
-        if (!handle->is16bitData)
-        {
-            handle->txData = xfer->txData;
-        }
-        else
-        {
-            handle->txData16 = xfer->txData16;
-        }
+        handle->txBuf.txData  = xfer->txData;
         handle->txDataSize    = xfer->dataSize;
         handle->txDataSizeAll = xfer->dataSize;
         handle->txState       = (uint8_t)kLPUART_TxBusy;
@@ -1724,8 +1717,11 @@ status_t LPUART_TransferGetSendCount(LPUART_Type *base, lpuart_handle_t *handle,
     else
     {
 #if defined(FSL_FEATURE_LPUART_HAS_FIFO) && FSL_FEATURE_LPUART_HAS_FIFO
-        *count = handle->txDataSizeAll - tmptxDataSize -
-                 ((base->WATER & LPUART_WATER_TXCOUNT_MASK) >> LPUART_WATER_TXCOUNT_SHIFT);
+        uint32_t txCount = ((base->WATER & LPUART_WATER_TXCOUNT_MASK) >> LPUART_WATER_TXCOUNT_SHIFT);
+        assert(handle->txDataSizeAll >= tmptxDataSize);
+        *count = (uint32_t)(handle->txDataSizeAll - tmptxDataSize);
+        assert(*count >= txCount);
+        *count -= txCount;
 #else
         if ((base->STAT & (uint32_t)kLPUART_TxDataRegEmptyFlag) != 0U)
         {
@@ -1733,6 +1729,7 @@ status_t LPUART_TransferGetSendCount(LPUART_Type *base, lpuart_handle_t *handle,
         }
         else
         {
+            assert(handle->txDataSizeAll > tmptxDataSize);
             *count = handle->txDataSizeAll - tmptxDataSize - 1U;
         }
 #endif
@@ -1834,7 +1831,8 @@ status_t LPUART_TransferReceiveNonBlocking(LPUART_Type *base,
                     }
                     else
                     {
-                        xfer->rxData16[bytesCurrentReceived] = handle->rxRingBuffer16[handle->rxRingBufferTail];
+                        ((uint16_t *)(void *)xfer->rxData)[bytesCurrentReceived] =
+                            ((const uint16_t *)(const void *)handle->rxRingBuffer)[handle->rxRingBufferTail];
                     }
                     bytesCurrentReceived++;
 
@@ -1857,11 +1855,11 @@ status_t LPUART_TransferReceiveNonBlocking(LPUART_Type *base,
 
                 if (!handle->is16bitData)
                 {
-                    handle->rxData = &xfer->rxData[bytesCurrentReceived];
+                    handle->rxBuf.rxData = &xfer->rxData[bytesCurrentReceived];
                 }
                 else
                 {
-                    handle->rxData16 = &xfer->rxData16[bytesCurrentReceived];
+                    handle->rxBuf.rxData = &xfer->rxData[bytesCurrentReceived * 2U];
                 }
                 handle->rxDataSize    = bytesToReceive;
                 handle->rxDataSizeAll = xfer->dataSize;
@@ -1889,11 +1887,11 @@ status_t LPUART_TransferReceiveNonBlocking(LPUART_Type *base,
         {
             if (!handle->is16bitData)
             {
-                handle->rxData = &xfer->rxData[bytesCurrentReceived];
+                handle->rxBuf.rxData = &xfer->rxData[bytesCurrentReceived];
             }
             else
             {
-                handle->rxData16 = &xfer->rxData16[bytesCurrentReceived];
+                handle->rxBuf.rxData = &xfer->rxData[bytesCurrentReceived * 2U];
             }
             handle->rxDataSize    = bytesToReceive;
             handle->rxDataSizeAll = bytesToReceive;
@@ -1932,7 +1930,7 @@ void LPUART_TransferAbortReceive(LPUART_Type *base, lpuart_handle_t *handle)
 {
     assert(NULL != handle);
 
-    /* Only abort the receive to handle->rxData, the RX ring buffer is still working. */
+    /* Only abort the receive to handle->rxBuf.rxData, the RX ring buffer is still working. */
     if (NULL == handle->rxRingBuffer)
     {
         /* Disable and re-enable the global interrupt to protect the interrupt enable register during read-modify-wrte.
@@ -1993,13 +1991,13 @@ static void LPUART_TransferHandleIDLEReady(LPUART_Type *base, lpuart_handle_t *h
         /* Using non block API to read the data from the registers. */
         if (!handle->is16bitData)
         {
-            LPUART_ReadNonBlocking(base, handle->rxData, tempCount);
-            handle->rxData = &handle->rxData[tempCount];
+            LPUART_ReadNonBlocking(base, handle->rxBuf.rxData, tempCount);
+            handle->rxBuf.rxData = &handle->rxBuf.rxData[tempCount];
         }
         else
         {
-            LPUART_ReadNonBlocking16bit(base, handle->rxData16, tempCount);
-            handle->rxData16 = &handle->rxData16[tempCount];
+            LPUART_ReadNonBlocking16bit(base, handle->rxBuf.rxData16, tempCount);
+            handle->rxBuf.rxData16 = &handle->rxBuf.rxData16[tempCount];
         }
         handle->rxDataSize -= tempCount;
         count -= tempCount;
@@ -2054,7 +2052,7 @@ static void LPUART_TransferHandleReceiveDataFull(LPUART_Type *base, lpuart_handl
     count = 1;
 #endif
 
-    /* If handle->rxDataSize is not 0, first save data to handle->rxData. */
+    /* If handle->rxDataSize is not 0, first save data to handle->rxBuf.rxData. */
     while ((0U != handle->rxDataSize) && (0U != count))
     {
 #if defined(FSL_FEATURE_LPUART_HAS_FIFO) && FSL_FEATURE_LPUART_HAS_FIFO
@@ -2066,13 +2064,13 @@ static void LPUART_TransferHandleReceiveDataFull(LPUART_Type *base, lpuart_handl
         /* Using non block API to read the data from the registers. */
         if (!handle->is16bitData)
         {
-            LPUART_ReadNonBlocking(base, handle->rxData, tempCount);
-            handle->rxData = &handle->rxData[tempCount];
+            LPUART_ReadNonBlocking(base, handle->rxBuf.rxData, tempCount);
+            handle->rxBuf.rxData = &handle->rxBuf.rxData[tempCount];
         }
         else
         {
-            LPUART_ReadNonBlocking16bit(base, handle->rxData16, tempCount);
-            handle->rxData16 = &handle->rxData16[tempCount];
+            LPUART_ReadNonBlocking16bit(base, handle->rxBuf.rxData16, tempCount);
+            handle->rxBuf.rxData16 = &handle->rxBuf.rxData16[tempCount];
         }
         handle->rxDataSize -= tempCount;
         count -= tempCount;
@@ -2130,21 +2128,21 @@ static void LPUART_TransferHandleReceiveDataFull(LPUART_Type *base, lpuart_handl
             {
                 if (!handle->is16bitData)
                 {
-                    handle->rxRingBuffer[tpmRxRingBufferHead] = (uint8_t)tpmData;
+                    handle->rxRingBuffer[tpmRxRingBufferHead] = (uint8_t)(tpmData & 0xFFU);
                 }
                 else
                 {
-                    handle->rxRingBuffer16[tpmRxRingBufferHead] = (uint16_t)(tpmData & 0x3FFU);
+                    ((uint16_t *)(void *)handle->rxRingBuffer)[tpmRxRingBufferHead] = (uint16_t)(tpmData & 0x3FFU);
                 }
             }
 #else
             if (!handle->is16bitData)
             {
-                handle->rxRingBuffer[tpmRxRingBufferHead] = (uint8_t)tpmData;
+                handle->rxRingBuffer[tpmRxRingBufferHead] = (uint8_t)(tpmData & 0xFFU);
             }
             else
             {
-                handle->rxRingBuffer16[tpmRxRingBufferHead] = (uint16_t)(tpmData & 0x3FFU);
+                ((uint16_t *)(void *)handle->rxRingBuffer)[tpmRxRingBufferHead] = (uint16_t)(tpmData & 0x3FFU);
             }
 #endif
 
@@ -2182,11 +2180,11 @@ static void LPUART_TransferHandleSendDataEmpty(LPUART_Type *base, lpuart_handle_
     uint32_t irqMask;
 /* Get the bytes that available at this moment. */
 #if defined(FSL_FEATURE_LPUART_HAS_FIFO) && FSL_FEATURE_LPUART_HAS_FIFO
-    assert(FSL_FEATURE_LPUART_FIFO_SIZEn(base) > 0);
-    count = (uint8_t)FSL_FEATURE_LPUART_FIFO_SIZEn(base) -
-            (uint8_t)((base->WATER & LPUART_WATER_TXCOUNT_MASK) >> LPUART_WATER_TXCOUNT_SHIFT);
+    uint32_t txCount = ((base->WATER & LPUART_WATER_TXCOUNT_MASK) >> LPUART_WATER_TXCOUNT_SHIFT);
+    assert(FSL_FEATURE_LPUART_FIFO_SIZEn(base) >= (int32_t)txCount);
+    count = (uint8_t)(((uint32_t)FSL_FEATURE_LPUART_FIFO_SIZEn(base) - txCount) & 0xFFU);
 #else
-    count = 1;
+    count = 1U;
 #endif
 
     while ((0U != handle->txDataSize) && (0U != count))
@@ -2194,19 +2192,19 @@ static void LPUART_TransferHandleSendDataEmpty(LPUART_Type *base, lpuart_handle_
 #if defined(FSL_FEATURE_LPUART_HAS_FIFO) && FSL_FEATURE_LPUART_HAS_FIFO
         tempCount = (uint8_t)MIN(handle->txDataSize, count);
 #else
-        tempCount = 1;
+        tempCount = 1U;
 #endif
 
         /* Using non block API to write the data to the registers. */
         if (!handle->is16bitData)
         {
-            LPUART_WriteNonBlocking(base, handle->txData, tempCount);
-            handle->txData = &handle->txData[tempCount];
+            LPUART_WriteNonBlocking(base, handle->txBuf.txData, tempCount);
+            handle->txBuf.txData = &handle->txBuf.txData[tempCount];
         }
         else
         {
-            LPUART_WriteNonBlocking16bit(base, handle->txData16, tempCount);
-            handle->txData16 = &handle->txData16[tempCount];
+            LPUART_WriteNonBlocking16bit(base, handle->txBuf.txData16, tempCount);
+            handle->txBuf.txData16 = &handle->txBuf.txData16[tempCount];
         }
         handle->txDataSize -= tempCount;
         count -= tempCount;
